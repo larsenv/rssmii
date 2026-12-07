@@ -1,26 +1,88 @@
 <?php
-require getcwd() . "/vendor/autoload.php"; // Composer
+// sentry/sentry 3.x (the newest that works without ext-curl) still triggers PHP 8.4+ deprecations
+error_reporting(E_ALL & ~E_DEPRECATED);
+require __DIR__ . "/vendor/autoload.php"; // Composer
+
+\Sentry\init([
+    "dsn" => "https://b26ec671512ec98106dbfab84fdfb355@o107347.ingest.us.sentry.io/4511695422619648",
+    // Malformed feeds and HTML make SimplePie and libxml raise warnings and notices all the time;
+    // those are the feed publisher's problem, not ours, so only report real errors and exceptions.
+    "error_types" => E_ALL & ~E_DEPRECATED & ~E_NOTICE & ~E_WARNING & ~E_USER_NOTICE & ~E_USER_WARNING,
+]);
 
 header("Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT");
 header("Content-Type: text/plain; charset=utf-8");
+
+/**
+ * Only fetch public http(s) feeds: the console supplies the URL, so refuse
+ * anything that would make this server talk to its own network.
+ */
+function validate_feed_url($raw): ?string
+{
+    if (!is_string($raw)) {
+        return null;
+    }
+    $url = trim(str_replace("]]", "", str_replace("![CDATA[", "", $raw)));
+    $parts = parse_url($url);
+    if (
+        $parts === false ||
+        !isset($parts["scheme"], $parts["host"]) ||
+        !in_array(strtolower($parts["scheme"]), ["http", "https"], true) ||
+        isset($parts["user"]) ||
+        isset($parts["pass"])
+    ) {
+        return null;
+    }
+    $host = trim($parts["host"], "[]");
+    $ips = filter_var($host, FILTER_VALIDATE_IP) ? [$host] : (gethostbynamel($host) ?: []);
+    if (!$ips) {
+        return null;
+    }
+    foreach ($ips as $ip) {
+        if (
+            !filter_var(
+                $ip,
+                FILTER_VALIDATE_IP,
+                FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+            )
+        ) {
+            return null;
+        }
+    }
+    return $url;
+}
+
+$feedUrl = validate_feed_url($_REQUEST["feedurl"] ?? null);
+if ($feedUrl === null) {
+    http_response_code(400);
+    echo "feedurl parameter is required and must be a public http(s) URL\r\n";
+    exit;
+}
+$customTitle = isset($_REQUEST["title"]) && is_string($_REQUEST["title"]) ? $_REQUEST["title"] : "";
 
 $httpModSince = !empty($_SERVER["HTTP_IF_MODIFIED_SINCE"])
     ? strtotime($_SERVER["HTTP_IF_MODIFIED_SINCE"])
     : 0;
 
 $feed = new SimplePie();
-$feed->set_feed_url(
-    str_replace("]]", "", str_replace("![CDATA[", "", $_REQUEST["feedurl"]))
-);
+$feed->set_feed_url($feedUrl);
+$feed->set_timeout(10);
 $feed->enable_cache(false);
 $feed->init();
+if ($feed->error()) {
+    // A failed fetch used to answer 200 with a fresh Last-Modified, so the Wii's next
+    // If-Modified-Since skipped everything published while the feed was unreachable.
+    // A bad or unreachable feed is expected, so log it locally instead of sending it to Sentry.
+    error_log("rssmii: could not fetch " . $feedUrl . ": " . $feed->error());
+    header_remove("Last-Modified");
+    http_response_code(502);
+    echo "Could not fetch the feed\r\n";
+    exit;
+}
 $feed->handle_content_type();
 
-use DataDog\DogStatsd;
-$statsd = new DogStatsd();
-
 $wc24mimebounary =
-    "BoundaryForDL" . date("YmdHi") . "/" . rand(1000000, 9999999);
+    "BoundaryForDL" . date("YmdHi") . "/" . random_int(1000000, 9999999);
 
 echo "--" . $wc24mimebounary . "\r\n";
 echo "Content-Type: text/plain\r\n\r\n";
@@ -28,14 +90,32 @@ echo "This part is ignored.\r\n\r\n\r\n";
 
 $i = 0;
 
+libxml_use_internal_errors(true);
+
 foreach ($feed->get_items() as $item) {
     $i += 1;
 
-    if (strtotime($item->get_date()) - $httpModSince < 0) {
+    if (((int) $item->get_date("U")) - $httpModSince < 0) {
         continue;
     }
 
+    $altTitle = $customTitle !== "" ? $customTitle : ($item->get_title() ?: "RSS Feed");
+
     /* Create the main body text. */
+
+    $raw_content = $item->get_content() ?: "";
+    libxml_clear_errors();
+    try {
+        $raw_description = \Soundasleep\Html2Text::convert(
+            $raw_content,
+            ["drop_links" => true]
+        );
+    } catch (\Throwable $e) {
+        // Feeds with broken HTML make html2text throw; fall back to plain stripping
+        $raw_description = trim(
+            html_entity_decode(strip_tags($raw_content), ENT_QUOTES | ENT_HTML5, "UTF-8")
+        );
+    }
 
     echo "--" .
         $wc24mimebounary .
@@ -48,13 +128,13 @@ foreach ($feed->get_items() as $item) {
         "To: allusers@rc24.xyz\r\n" .
         "Subject: \r\n" .
         "MIME-Version: 1.0\r\n" .
-        "Content-Type: multipart/mixed; boundary=\"----=Content_";
+        "Content-Type: multipart/mixed; boundary=\"----=Content_" .
         $i .
         "\"\r\n" .
         "Content-Transfer-Encoding: 7bit\r\n" .
         "X-Wii-AltName: " .
         base64_encode(
-            mb_convert_encoding($_REQUEST["title"], "UTF-16", "auto")
+            mb_convert_encoding($altTitle, "UTF-16BE", "UTF-8")
         ) .
         "\r\n" .
         "X-Wii-MB-NoReply: 1\r\n\r\n" .
@@ -62,25 +142,22 @@ foreach ($feed->get_items() as $item) {
         $i .
         "\r\n" .
         "Content-Type: text/plain; charset=utf-8\r\n" .
-        "Content-Transfer-Encoding: 7bit\r\n\r\n" .
-        ($raw_description = \Soundasleep\Html2Text::convert(
-            $item->get_content(),
-            ["drop_links" => true]
-        ));
+        "Content-Transfer-Encoding: 7bit\r\n\r\n";
 
     $description =
-        mb_convert_encoding($item->get_title(), "UTF-8", "auto") . "\r\n";
+        mb_convert_encoding($item->get_title() ?: "", "UTF-8", "UTF-8") . "\r\n";
     $description .= "-- " . $item->get_link() . "\r\n\r\n";
-    $description .= mb_convert_encoding($raw_description, "UTF-8", "auto");
+    $description .= mb_convert_encoding($raw_description, "UTF-8", "UTF-8");
 
-    // Message text can't be longer than ~3000 characters
+    // Message text can not be longer than ~3000 characters
     $description =
         strlen($description) > 2900
-            ? substr($description, 0, 2900) . "[...]"
+            ? mb_strcut($description, 0, 2900, "UTF-8") . "[...]"
             : $description;
 
-    echo "\r\n\r\n" .
-        $description .
+    // The body used to be sent twice: once as the raw, uncapped text (right after the headers)
+    // and again here. Only this capped copy belongs in the message.
+    echo $description .
         "\r\n\r\n" .
         "------=Content_" .
         $i .
@@ -134,7 +211,3 @@ foreach ($feed->get_items() as $item) {
     }
 }
 echo "--" . $wc24mimebounary . "--\r\n\r\n";
-
-// $statsd->increment(rss.feeds_processed);
-
-?>
